@@ -123,10 +123,9 @@ Ultimate 2 Wireless Controller を中心とした、GitHub 上の関連オープ
   - .NET 側・ネイティブ DLL 側ともにビットマスクを丸めたり単一ボタンへ制限したりする処理は存在せず、`uint[22]` の生バイトをそのまま送信する。
 - **複数ボタン同時押し（32bit ビットマスク OR）の実機検証結果**:
   - `0x00001020`（`0x1000 | 0x0020`）の書き込みで実機の 2 ボタン同時押し動作を確認済み。
-  - その後の個別ボタン実機確認で `X↔Y` および `RT (R2) ↔ Home` のずれが判明したため、現在の [Hook.cs](../U2MultiPatchHelper/Hook.cs) では `AdvanceSuper.Mode.KeyMap` の定義・実機反応に合わせて修正済み（下表）。
   - Switch モード（`gamepad_mode == 0`）では `A↔B` / `X↔Y` の入れ替えが発生するため、[Hook.cs](../U2MultiPatchHelper/Hook.cs) 側でモード別テーブルにしている。
 
-| ビットマスク | XInput モード（`Hook.cs` / `KeyMap` 準拠） | `BasicAdvanceUIData` 定数名 |
+| ビットマスク | XInput モード（`Hook.cs` / `KeyMap` 準拠） | `BasicAdvanceUIData` フィールド名（初期値） |
 | :--- | :--- | :--- |
 | `0x00002000` | A | `KEY_A_MAP` (8192) |
 | `0x00001000` | B | `KEY_B_MAP` (4096) |
@@ -135,7 +134,7 @@ Ultimate 2 Wireless Controller を中心とした、GitHub 上の関連オープ
 | `0x00000400` | L1 / LB | `KEY_L1_MAP` (1024) |
 | `0x00000800` | R1 / RB | `KEY_R1_MAP` (2048) |
 | `0x00004000` | L2 / LT | `KEY_L2_MAP` (16384) |
-| `0x00008000` | R2 / RT（※定数名と逆） | `KEY_HOME_MAP` (32768) |
+| `0x00008000` | R2 / RT | `KEY_R2_MAP` (初期値 `131072` → 実行時 `32768`) |
 | `0x00000002` | L3 | `KEY_L3_MAP` (2) |
 | `0x00000004` | R3 | `KEY_R3_MAP` (4) |
 | `0x00000200` | Up | `DIR_UP_MAP` (512) |
@@ -144,9 +143,9 @@ Ultimate 2 Wireless Controller を中心とした、GitHub 上の関連オープ
 | `0x00000040` | Right | `DIR_RIGHT_MAP` (64) |
 | `0x00000001` | Start | `KEY_START_MAP` (1) |
 | `0x00000008` | Select | `KEY_SELECT_MAP` (8) |
-| `0x00020000` | Home（※定数名と逆） | `KEY_R2_MAP` (131072) |
+| `0x00020000` | Home | `KEY_HOME_MAP` (初期値 `32768` → 実行時 `131072`) |
 
-※ `BasicAdvanceUIData` 側では `KEY_R2_MAP` (`0x20000`) と `KEY_HOME_MAP` (`0x8000`) が実機挙動・`AdvanceSuper.Mode.KeyMap` 列挙体と逆になっています。個別ボタンや Switch モードはファームウェア更新等で差異が出る可能性があるため、変更時は実機で確認してください。
+※ `BasicAdvanceUIData` のコンストラクタ初期値では SN30 Pro+ 旧 HID 互換のため `KEY_R2_MAP = 0x20000` / `KEY_HOME_MAP = 0x8000` となっていますが、新機種（`PID_Xcloud` / `PID_USB_Ultimate` / `PID_USB_Ultimate2` または `!HIDManage.isSN30PlusOldHid()`）では実行時に `AutoR2AndHome()` → `changeKey()` が呼ばれ、`KEY_R2_MAP = 0x8000` / `KEY_HOME_MAP = 0x20000` へ入れ替わります（`AdvanceSuper.Mode.KeyMap` 列挙体は最初からこの値と一致）。`u2-multi-patcher/Program.cs` の `VerifyCompatibility` はコンストラクタ初期値を検証しているため、そちらは `0x20000` / `0x8000` を期待値としています。個別ボタンや Switch モードはファームウェア更新等で差異が出る可能性があるため、変更時は実機で確認してください。
 
 ### 3.3 デバイス検出・ハンドシェイク（本ワークスペース検証済み）
 

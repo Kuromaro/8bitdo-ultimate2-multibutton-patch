@@ -131,12 +131,12 @@ PatchBuilder.exe [official-app-folder] [--patch-only] [--no-pause]
 | `L` (`L1`/`LB`) | `0x00000400` | |
 | `R` (`R1`/`RB`) | `0x00000800` | |
 | `L2` (`LT`) | `0x00004000` | |
-| `R2` (`RT`) | `0x00008000` | Swapped with `KEY_HOME_MAP` in `BasicAdvanceUIData` |
+| `R2` (`RT`) | `0x00008000` | `KEY_R2_MAP` is `0x20000` initially; switched to `0x8000` at runtime by `AutoR2AndHome()` |
 | `L3` (`LS`) | `0x00000002` | |
 | `R3` (`RS`) | `0x00000004` | |
 | `START` | `0x00000001` | |
 | `SELECT` | `0x00000008` | |
-| `HOME` | `0x00020000` | Swapped with `KEY_R2_MAP` in `BasicAdvanceUIData` |
+| `HOME` | `0x00020000` | `KEY_HOME_MAP` is `0x8000` initially; switched to `0x20000` at runtime by `AutoR2AndHome()` |
 | `Up` | `0x00000200` | |
 | `Down` | `0x00000100` | |
 | `Left` | `0x00000080` | |
