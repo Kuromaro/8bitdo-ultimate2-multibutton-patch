@@ -12,15 +12,17 @@ namespace U2MultiPatcher
         {
             bool noPause = args.Any(a => a.Equals("--no-pause", StringComparison.OrdinalIgnoreCase));
             bool patchOnly = args.Any(a => a.Equals("--patch-only", StringComparison.OrdinalIgnoreCase));
+            bool devHelper = args.Any(a => a.Equals("--dev-helper", StringComparison.OrdinalIgnoreCase));
             bool showHelp = args.Any(a => a == "--help" || a == "-h");
 
             if (showHelp)
             {
                 Console.WriteLine("8BitDo Ultimate Software V2 Multi-Button Patch Builder");
                 Console.WriteLine("使い方:");
-                Console.WriteLine("  PatchBuilder.exe [公式アプリフォルダ] [--patch-only] [--no-pause]");
+                Console.WriteLine("  PatchBuilder.exe [公式アプリフォルダ] [--patch-only] [--no-pause] [--dev-helper]");
                 Console.WriteLine("  - 引数なし: 8BitDo_Ultimate_Software_V2_Windows または同一フォルダから公式 exe を自動検出");
                 Console.WriteLine("  - --patch-only: 既存 PatchedApp\\*.orig に対して IL パッチのみ再適用");
+                Console.WriteLine("  - --dev-helper: 埋め込みリソースではなくローカルビルドの U2MultiPatchHelper.dll を使用");
                 return 0;
             }
 
@@ -33,14 +35,14 @@ namespace U2MultiPatcher
                 {
                     patchedDir = Path.GetFullPath("PatchedApp");
                     string helperDst = Path.Combine(patchedDir, "U2MultiPatchHelper.dll");
-                    RebuildPipeline.ExtractHelperDll(helperDst);
+                    RebuildPipeline.ExtractHelperDll(helperDst, devHelper);
                 }
                 else
                 {
                     var (srcDir, outDir) = RebuildPipeline.ResolveDirectories(args);
                     Console.WriteLine("Source: " + srcDir);
                     Console.WriteLine("Output: " + outDir);
-                    RebuildPipeline.PreparePatchedApp(srcDir, outDir);
+                    RebuildPipeline.PreparePatchedApp(srcDir, outDir, devHelper);
                     patchedDir = outDir;
                 }
 
@@ -87,9 +89,12 @@ namespace U2MultiPatcher
             resolver.AddSearchDirectory(patchedDir);
 
             using var helperAsm = AssemblyDefinition.ReadAssembly(helperDst, new ReaderParameters { AssemblyResolver = resolver });
-            var hookType = helperAsm.MainModule.GetType("U2MultiPatchHelper.Hook");
-            var handleClickSrc = hookType.Methods.First(m => m.Name == "HandleMappingClick");
-            var afterRefreshSrc = hookType.Methods.First(m => m.Name == "AfterRefreshMappingUI");
+            var hookType = helperAsm.MainModule.GetType("U2MultiPatchHelper.Hook")
+                ?? throw new Exception("U2MultiPatchHelper.Hook not found in helper DLL");
+            var handleClickSrc = hookType.Methods.FirstOrDefault(m => m.Name == "HandleMappingClick")
+                ?? throw new Exception("Hook.HandleMappingClick not found in helper DLL");
+            var afterRefreshSrc = hookType.Methods.FirstOrDefault(m => m.Name == "AfterRefreshMappingUI")
+                ?? throw new Exception("Hook.AfterRefreshMappingUI not found in helper DLL");
 
             var asm = AssemblyDefinition.ReadAssembly(origDll, new ReaderParameters { AssemblyResolver = resolver });
             using var _asmGuard = asm;
@@ -115,9 +120,10 @@ namespace U2MultiPatcher
             // 2. Patch BasicAdvanceUIData.dataWithMapKey(uint mapkey, S_ButtonKeyType type)
             var basicUi = mod.GetType("AdvanceSuper.AdvancesUI.BasicAdvanceUIData");
             if (basicUi == null) throw new Exception("BasicAdvanceUIData not found");
-            var dataWithMapKey = basicUi.Methods.First(m =>
+            var dataWithMapKey = basicUi.Methods.FirstOrDefault(m =>
                 m.Name == "dataWithMapKey" && m.Parameters.Count == 2 &&
-                m.Parameters[0].ParameterType.MetadataType == MetadataType.UInt32);
+                m.Parameters[0].ParameterType.MetadataType == MetadataType.UInt32)
+                ?? throw new Exception("BasicAdvanceUIData.dataWithMapKey(uint, S_ButtonKeyType) not found");
             {
                 var il = dataWithMapKey.Body.GetILProcessor();
                 var returns = dataWithMapKey.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList();
@@ -125,15 +131,18 @@ namespace U2MultiPatcher
                 foreach (var ret in returns)
                 {
                     // Stack at ret: [S_KeyMapping]
-                    il.InsertBefore(ret, il.Create(OpCodes.Dup));
+                    var dup = il.Create(OpCodes.Dup);
+                    il.InsertBefore(ret, dup);
                     il.InsertBefore(ret, il.Create(OpCodes.Ldarg_1)); // uint mapkey
                     il.InsertBefore(ret, il.Create(OpCodes.Stfld, rawMaskField));
+                    RedirectBranchTargets(dataWithMapKey.Body, ret, dup);
                 }
                 Console.WriteLine($"[2/5] Patched BasicAdvanceUIData.dataWithMapKey(uint, S_ButtonKeyType) ({returns.Count} ret site(s))");
             }
 
             // 3. Patch BasicAdvanceUIData.mapKeyWith(MAP_KEY_E, S_ButtonKeyType, List<S_KeyMapping>)
-            var mapKeyWith = basicUi.Methods.First(m => m.Name == "mapKeyWith" && m.Parameters.Count == 3);
+            var mapKeyWith = basicUi.Methods.FirstOrDefault(m => m.Name == "mapKeyWith" && m.Parameters.Count == 3)
+                ?? throw new Exception("BasicAdvanceUIData.mapKeyWith(MAP_KEY_E, S_ButtonKeyType, List<S_KeyMapping>) not found");
             {
                 var il = mapKeyWith.Body.GetILProcessor();
                 var getMappingCall = mapKeyWith.Body.Instructions.FirstOrDefault(i =>
@@ -150,7 +159,6 @@ namespace U2MultiPatcher
 
                 // Clone the ldloc instruction to inspect RawMask before falling back to keyMapWith
                 Instruction cloneLoad1 = CloneLdloc(il, loadSkm);
-                Instruction cloneLoad2 = CloneLdloc(il, loadSkm);
 
                 var rawLocal = new VariableDefinition(mod.TypeSystem.UInt32);
                 mapKeyWith.Body.Variables.Add(rawLocal);
@@ -164,13 +172,16 @@ namespace U2MultiPatcher
                     anchor = loadSkm.Previous;
                 }
 
+                // Redirect any existing branches targeting anchor to the new RawMask check
+                RedirectBranchTargets(mapKeyWith.Body, anchor, cloneLoad1);
+
                 // Check: uint r = s_KeyMapping.RawMask; if (r != 0) return r;
                 var skipLbl = anchor;
                 il.InsertBefore(anchor, cloneLoad1);
                 il.InsertBefore(anchor, il.Create(OpCodes.Ldfld, rawMaskField));
                 il.InsertBefore(anchor, il.Create(OpCodes.Stloc, rawLocal));
                 il.InsertBefore(anchor, il.Create(OpCodes.Ldloc, rawLocal));
-                il.InsertBefore(anchor, il.Create(OpCodes.Brfalse_S, skipLbl));
+                il.InsertBefore(anchor, il.Create(OpCodes.Brfalse, skipLbl));
                 il.InsertBefore(anchor, il.Create(OpCodes.Ldloc, rawLocal));
                 il.InsertBefore(anchor, il.Create(OpCodes.Ret));
                 Console.WriteLine("[3/5] Patched BasicAdvanceUIData.mapKeyWith to honor S_KeyMapping.RawMask");
@@ -179,37 +190,33 @@ namespace U2MultiPatcher
             // 4. Patch MappingView.Mapping_Click(object sender, RoutedEventArgs e)
             var mappingView = mod.GetType("AdvanceSuper.View.View_Mapping.MappingView");
             if (mappingView == null) throw new Exception("MappingView not found");
-            var mappingClick = mappingView.Methods.First(m => m.Name == "Mapping_Click" && m.Parameters.Count == 2);
+            var mappingClick = mappingView.Methods.FirstOrDefault(m => m.Name == "Mapping_Click" && m.Parameters.Count == 2)
+                ?? throw new Exception("MappingView.Mapping_Click not found");
             {
                 var il = mappingClick.Body.GetILProcessor();
                 var first = mappingClick.Body.Instructions[0];
                 il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
                 il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
                 il.InsertBefore(first, il.Create(OpCodes.Call, handleClickRef));
-                il.InsertBefore(first, il.Create(OpCodes.Brfalse_S, first));
+                il.InsertBefore(first, il.Create(OpCodes.Brfalse, first));
                 il.InsertBefore(first, il.Create(OpCodes.Ret));
                 Console.WriteLine("[4/5] Patched MappingView.Mapping_Click");
             }
 
             // 5. Patch MappingView.RefreshMappingUI()
-            var refreshUi = mappingView.Methods.First(m => m.Name == "RefreshMappingUI" && m.Parameters.Count == 0);
+            var refreshUi = mappingView.Methods.FirstOrDefault(m => m.Name == "RefreshMappingUI" && m.Parameters.Count == 0)
+                ?? throw new Exception("MappingView.RefreshMappingUI not found");
             {
                 var il = refreshUi.Body.GetILProcessor();
                 var returns = refreshUi.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList();
                 foreach (var ret in returns)
                 {
-                    // Insert call before ret, redirecting any branch targeting ret to the new ldarg.0
+                    // Insert call before ret, redirecting any branch (including switch) targeting ret to the new ldarg.0
                     var callLd = il.Create(OpCodes.Ldarg_0);
                     var callInst = il.Create(OpCodes.Call, afterRefreshRef);
                     il.InsertBefore(ret, callLd);
                     il.InsertBefore(ret, callInst);
-                    foreach (var ins in refreshUi.Body.Instructions)
-                    {
-                        if (ins.Operand == ret)
-                        {
-                            ins.Operand = callLd;
-                        }
-                    }
+                    RedirectBranchTargets(refreshUi.Body, ret, callLd);
                 }
                 Console.WriteLine($"[5/5] Patched MappingView.RefreshMappingUI ({returns.Count} ret site(s))");
             }
@@ -328,6 +335,27 @@ namespace U2MultiPatcher
                     return true;
                 default:
                     return false;
+            }
+        }
+
+        private static void RedirectBranchTargets(MethodBody body, Instruction oldTarget, Instruction newTarget)
+        {
+            foreach (var ins in body.Instructions)
+            {
+                if (ReferenceEquals(ins.Operand, oldTarget))
+                {
+                    ins.Operand = newTarget;
+                }
+                else if (ins.Operand is Instruction[] targets)
+                {
+                    for (int i = 0; i < targets.Length; i++)
+                    {
+                        if (ReferenceEquals(targets[i], oldTarget))
+                        {
+                            targets[i] = newTarget;
+                        }
+                    }
+                }
             }
         }
 

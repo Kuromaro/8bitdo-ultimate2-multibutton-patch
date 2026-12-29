@@ -113,22 +113,25 @@ namespace U2MultiPatcher
             }
         }
 
-        public static void ExtractHelperDll(string dstPath)
+        public static void ExtractHelperDll(string dstPath, bool allowDevHelper = false)
         {
-            // Prefer dev build if present nearby, otherwise extract embedded resource
-            string[] devCandidates =
+            if (allowDevHelper)
             {
-                Path.Combine(Environment.CurrentDirectory, "U2MultiPatchHelper", "bin", HELPER_DLL_NAME),
-                Path.Combine(AppContext.BaseDirectory, "U2MultiPatchHelper", "bin", HELPER_DLL_NAME),
-            };
-            foreach (string c in devCandidates)
-            {
-                if (File.Exists(c))
+                string[] devCandidates =
                 {
-                    File.Copy(c, dstPath, overwrite: true);
-                    Console.WriteLine("  Helper DLL (dev build): " + c);
-                    return;
+                    Path.Combine(Environment.CurrentDirectory, "U2MultiPatchHelper", "bin", HELPER_DLL_NAME),
+                    Path.Combine(AppContext.BaseDirectory, "U2MultiPatchHelper", "bin", HELPER_DLL_NAME),
+                };
+                foreach (string c in devCandidates)
+                {
+                    if (File.Exists(c))
+                    {
+                        File.Copy(c, dstPath, overwrite: true);
+                        Console.WriteLine("  Helper DLL (dev build): " + c);
+                        return;
+                    }
                 }
+                Console.WriteLine("  [WARN] --dev-helper 指定ですがローカルビルドが見つからないため埋め込みリソースを使用します。");
             }
 
             Assembly self = typeof(RebuildPipeline).Assembly;
@@ -142,8 +145,23 @@ namespace U2MultiPatcher
             Console.WriteLine("  Helper DLL (embedded): " + dstPath);
         }
 
-        public static void PreparePatchedApp(string srcDir, string outDir)
+        private static void EnsureDistinctDirectories(string srcDir, string outDir)
         {
+            string normSrc = Path.GetFullPath(srcDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string normOut = Path.GetFullPath(outDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+            if (normSrc.Equals(normOut, StringComparison.OrdinalIgnoreCase) ||
+                normSrc.StartsWith(normOut, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception(
+                    $"出力先 ({outDir}) が公式アプリフォルダ ({srcDir}) と同一または親フォルダのため中断しました。\n" +
+                    "公式アプリフォルダの名前を PatchedApp 以外に変更してから再実行してください。");
+            }
+        }
+
+        public static void PreparePatchedApp(string srcDir, string outDir, bool allowDevHelper = false)
+        {
+            EnsureDistinctDirectories(srcDir, outDir);
             string srcExe = Path.Combine(srcDir, MAIN_EXE_NAME);
             EnsurePatchedAppNotRunning(outDir);
 
@@ -265,9 +283,9 @@ namespace U2MultiPatcher
                 CopyDirectory(dataSrc, dataDst);
             }
 
-            // 5. Place helper DLL (dev build or embedded resource)
+            // 5. Place helper DLL (embedded resource, or dev build when --dev-helper is specified)
             Console.WriteLine("[5/6] Installing U2MultiPatchHelper.dll...");
-            ExtractHelperDll(Path.Combine(outDir, HELPER_DLL_NAME));
+            ExtractHelperDll(Path.Combine(outDir, HELPER_DLL_NAME), allowDevHelper);
         }
 
         private static long FindBundleSignature(string exePath)
@@ -460,6 +478,8 @@ namespace U2MultiPatcher
                 ReadExact(fs, hdr, 0, hdr.Length);
 
                 int peOff = BitConverter.ToInt32(hdr, 0x3C);
+                if (peOff < 0 || peOff + 26 > hdr.Length)
+                    throw new Exception("無効な PE ヘッダーオフセットが検出されました。");
                 ushort numSec = BitConverter.ToUInt16(hdr, peOff + 6);
                 ushort optSz = BitConverter.ToUInt16(hdr, peOff + 20);
                 ushort optMagic = BitConverter.ToUInt16(hdr, peOff + 24);
@@ -487,11 +507,20 @@ namespace U2MultiPatcher
                 }
 
                 // Clear Single-File bundle header offset (8 bytes before signature)
+                if (sigOffset < 8 || sigOffset > host.Length)
+                {
+                    throw new Exception($"バンドルシグネチャ位置 (0x{sigOffset:x}) が apphost 範囲外 (0x{host.Length:x}) です。");
+                }
                 Buffer.BlockCopy(BitConverter.GetBytes(0L), 0, host, (int)(sigOffset - 8), 8);
 
                 // Clear Authenticode Security Directory (data dir index 4)
                 int ddBase = peOff + 24 + (optMagic == 0x10B ? 96 : 112);
-                Buffer.BlockCopy(BitConverter.GetBytes(0L), 0, host, ddBase + 4 * 8, 8);
+                int secDirOff = ddBase + 4 * 8;
+                if (secDirOff + 8 > host.Length)
+                {
+                    throw new Exception("PE Security Directory が apphost 範囲外です。");
+                }
+                Buffer.BlockCopy(BitConverter.GetBytes(0L), 0, host, secDirOff, 8);
             }
 
             File.WriteAllBytes(dstExe, host);
@@ -518,8 +547,21 @@ namespace U2MultiPatcher
             byte[] data = File.ReadAllBytes(srcDll);
 
             int peOff = BitConverter.ToInt32(data, 0x3C);
+            if (peOff < 0 || peOff + 26 > data.Length)
+            {
+                Console.WriteLine("  [WARN] 8BitDoAdvance.dll: invalid PE header; skipping log patch");
+                File.WriteAllBytes(dstDll, data);
+                return;
+            }
             ushort numSec = BitConverter.ToUInt16(data, peOff + 6);
             ushort optSz = BitConverter.ToUInt16(data, peOff + 20);
+            ushort optMagic = BitConverter.ToUInt16(data, peOff + 24);
+            if (optMagic != 0x10B)
+            {
+                Console.WriteLine($"  [WARN] 8BitDoAdvance.dll: expected PE32 (0x10B), got 0x{optMagic:X}; skipping log patch");
+                File.WriteAllBytes(dstDll, data);
+                return;
+            }
             uint imageBase = BitConverter.ToUInt32(data, peOff + 24 + 28);
             int secOff = peOff + 24 + optSz;
 
@@ -608,6 +650,12 @@ namespace U2MultiPatcher
                 }
 
                 int jneOff = matches[0].jneOff;
+                long targetOff = (long)jneOff + 6 + matches[0].rel;
+                if (targetOff <= refOff || targetOff >= data.Length)
+                {
+                    Console.WriteLine($"  [WARN] {label}: unexpected guard branch target 0x{targetOff:x}; skipping");
+                    return;
+                }
                 int targetRel = matches[0].rel + 1;
                 uint jneVa = OffToVa(jneOff)?.va ?? 0;
                 string oldHex = BitConverter.ToString(data, jneOff, 6).Replace("-", "").ToLowerInvariant();
@@ -644,6 +692,7 @@ namespace U2MultiPatcher
             int shift = 0;
             while (true)
             {
+                if (shift >= 35) throw new InvalidDataException("Invalid 7-bit encoded integer in bundle manifest.");
                 byte b = br.ReadByte();
                 count |= (b & 0x7F) << shift;
                 if ((b & 0x80) == 0) break;

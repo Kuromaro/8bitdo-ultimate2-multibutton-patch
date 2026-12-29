@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -13,6 +14,15 @@ namespace U2MultiPatchHelper
     public static class Hook
     {
         private const string BADGE_TAG = "U2MultiPatchBadge";
+
+        private sealed class BadgeBinding
+        {
+            public DependencyPropertyChangedEventHandler Handler;
+            public Image HiddenImage;
+        }
+
+        private static readonly ConditionalWeakTable<Button, BadgeBinding> s_badgeBindings =
+            new ConditionalWeakTable<Button, BadgeBinding>();
 
         private sealed class ButtonDef
         {
@@ -144,36 +154,6 @@ namespace U2MultiPatchHelper
                 }
             }
             return active;
-        }
-
-        private static string FormatMaskShort(uint mask, bool isSwitchLayout)
-        {
-            if (mask == 0) return "None";
-            ButtonDef[] defs = GetButtonDefs(isSwitchLayout);
-            List<string> names = new List<string>();
-            uint rem = mask;
-            foreach (ButtonDef d in defs)
-            {
-                if (d.Mask != 0 && (rem & d.Mask) == d.Mask)
-                {
-                    names.Add(d.Label);
-                    rem &= ~d.Mask;
-                }
-            }
-            if (rem != 0)
-            {
-                names.Add("0x" + rem.ToString("X"));
-            }
-            if (names.Count >= 3)
-            {
-                return names[0] + "+" + names[1] + "+…";
-            }
-            string full = string.Join("+", names);
-            if (full.Length > 10 && names.Count == 2)
-            {
-                return names[0] + "+…";
-            }
-            return full;
         }
 
         private static object GetSettingMenuView(Assembly asm)
@@ -717,20 +697,42 @@ namespace U2MultiPatchHelper
             u2uiType?.GetMethod("saveCurrentConfig", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null)
                 ?.Invoke(u2ui, null);
 
-            int slot = Convert.ToInt32(u2uiType?.GetMethod("getUltimate2Index", BindingFlags.Public | BindingFlags.Instance)?.Invoke(u2ui, null));
-            int typeIndex = 0;
-            MethodInfo getIdx = settingMenuType?.GetMethod("getTypeIndex", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (settingMenu != null && getIdx != null)
+            MethodInfo getSlot = u2uiType?.GetMethod("getUltimate2Index", BindingFlags.Public | BindingFlags.Instance);
+            if (u2ui == null || getSlot == null)
             {
-                typeIndex = Convert.ToInt32(getIdx.Invoke(settingMenu, new object[] { targetKeyType }));
+                MessageBox.Show("スロット番号の取得に失敗しました (getUltimate2Index が見つかりません)。", "Multi-Button Patch", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
             }
+            object slotObj = getSlot.Invoke(u2ui, null);
+            if (slotObj == null)
+            {
+                MessageBox.Show("スロット番号の取得結果が空でした。", "Multi-Button Patch", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            int slot = Convert.ToInt32(slotObj);
+
+            MethodInfo getIdx = settingMenuType?.GetMethod("getTypeIndex", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (settingMenu == null || getIdx == null)
+            {
+                MessageBox.Show("ボタン種別インデックスの取得に失敗しました (getTypeIndex が見つかりません)。", "Multi-Button Patch", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            object idxObj = getIdx.Invoke(settingMenu, new object[] { targetKeyType });
+            if (idxObj == null)
+            {
+                MessageBox.Show("ボタン種別インデックスの取得結果が空でした。", "Multi-Button Patch", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            int typeIndex = Convert.ToInt32(idxObj);
 
             bool ok = false;
             MethodInfo writeMapKey = u2AdvType?.GetMethod("writeMapKey", BindingFlags.Public | BindingFlags.Static);
-            if (writeMapKey != null)
+            if (writeMapKey == null)
             {
-                ok = Convert.ToBoolean(writeMapKey.Invoke(null, new object[] { typeIndex, slot }));
+                MessageBox.Show("書き込み API が見つかりませんでした (writeMapKey)。", "Multi-Button Patch", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
             }
+            ok = Convert.ToBoolean(writeMapKey.Invoke(null, new object[] { typeIndex, slot }));
 
             MethodInfo refresh = mappingView.GetType().GetMethod("RefreshMappingUI", BindingFlags.Public | BindingFlags.Instance);
             refresh?.Invoke(mappingView, null);
@@ -781,6 +783,21 @@ namespace U2MultiPatchHelper
                     Image img = mt.GetField("image", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(mObj) as Image;
                     object dirObj = mt.GetField("buttonDirection", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(mObj);
                     if (btnType == null || btn == null) continue;
+
+                    // Detach any previous IsVisibleChanged handler and restore image visibility
+                    // only if it was previously hidden by this patch.
+                    if (s_badgeBindings.TryGetValue(btn, out BadgeBinding prevBinding))
+                    {
+                        if (prevBinding.Handler != null)
+                        {
+                            btn.IsVisibleChanged -= prevBinding.Handler;
+                        }
+                        if (prevBinding.HiddenImage != null)
+                        {
+                            prevBinding.HiddenImage.Visibility = Visibility.Visible;
+                        }
+                        s_badgeBindings.Remove(btn);
+                    }
 
                     object km = FindKeyMapping(asm, btnType);
                     if (km == null) continue;
@@ -941,7 +958,7 @@ namespace U2MultiPatchHelper
                     canvas.Children.Add(badge);
 
                     // Keep badge & hidden single-icon synced with Front/Back tab switches
-                    btn.IsVisibleChanged += (s, e) =>
+                    DependencyPropertyChangedEventHandler visHandler = (s, e) =>
                     {
                         badge.Visibility = btn.Visibility;
                         if (img != null)
@@ -949,6 +966,12 @@ namespace U2MultiPatchHelper
                             img.Visibility = Visibility.Hidden;
                         }
                     };
+                    btn.IsVisibleChanged += visHandler;
+                    s_badgeBindings.Add(btn, new BadgeBinding
+                    {
+                        Handler = visHandler,
+                        HiddenImage = img
+                    });
                 }
             }
             catch
