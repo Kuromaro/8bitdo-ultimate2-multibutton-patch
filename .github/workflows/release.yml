@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDKs
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: Build U2MultiPatchHelper
+        run: dotnet build U2MultiPatchHelper\U2MultiPatchHelper.csproj -c Release
+
+      - name: Publish PatchBuilder (single-file win-x64)
+        run: >
+          dotnet publish u2-multi-patcher\u2-multi-patcher.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:AssemblyName=PatchBuilder
+          -p:DebugType=none
+          -o dist
+
+      - name: Stage distribution README and SHA-256 checksum
+        shell: pwsh
+        run: |
+          Copy-Item docs\README_dist.md dist\README.md -Force
+          $hash = (Get-FileHash dist\PatchBuilder.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  PatchBuilder.exe" | Set-Content -Path dist\SHA256SUMS.txt -Encoding ASCII
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PatchBuilder-win-x64
+          path: |
+            dist\PatchBuilder.exe
+            dist\README.md
+            dist\SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist\PatchBuilder.exe
+            dist\README.md
+            dist\SHA256SUMS.txt
